@@ -1,0 +1,353 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Generate project files
+        run: |
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "SmoothOpen"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.25" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          android.suppressUnsupportedCompileSdk=36
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.smoothopen.app"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.smoothopen.app"
+                  minSdk = 26          // Android 8.0
+                  targetSdk = 35       // naikkan saat SDK Android 17 sudah rilis stabil
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+              <application
+                  android:label="Smooth Open"
+                  android:allowBackup="true"
+                  android:theme="@android:style/Theme.DeviceDefault">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".AnimService"
+                      android:exported="true"
+                      android:label="Smooth Open"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:canRetrieveWindowContent="false"
+              android:notificationTimeout="0"
+              android:description="@string/service_desc" />
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <resources>
+              <string name="service_desc">Menampilkan animasi buka aplikasi yang halus di semua launcher. Layanan ini tidak membaca isi layar.</string>
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/smoothopen/app
+          cat > app/src/main/java/com/smoothopen/app/Prefs.kt <<'EOF_FILE'
+          package com.smoothopen.app
+
+          import android.content.Context
+
+          object Prefs {
+              const val OFF = 0; const val LOW = 1; const val MEDIUM = 2; const val HIGH = 3
+              private const val FILE = "cfg"
+              private const val KEY = "level"
+
+              fun level(c: Context): Int =
+                  c.getSharedPreferences(FILE, Context.MODE_PRIVATE).getInt(KEY, MEDIUM)
+
+              fun set(c: Context, v: Int) =
+                  c.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putInt(KEY, v).apply()
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/smoothopen/app/AnimService.kt <<'EOF_FILE'
+          package com.smoothopen.app
+
+          import android.accessibilityservice.AccessibilityService
+          import android.animation.Animator
+          import android.animation.AnimatorListenerAdapter
+          import android.animation.ValueAnimator
+          import android.content.Intent
+          import android.content.res.Configuration
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.animation.PathInterpolator
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+
+          class AnimService : AccessibilityService() {
+
+              private val main = Handler(Looper.getMainLooper())
+              private var lastPkg: String? = null
+              private var lastTime = 0L
+              private var overlay: View? = null
+              private var launchers: Set<String> = emptySet()
+              private var ime: Set<String> = emptySet()
+
+              // Kurva ala iOS: cepat di awal, mendarat lembut
+              private val iosCurve = PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
+
+              override fun onServiceConnected() {
+                  refreshPackages()
+              }
+
+              private fun refreshPackages() {
+                  val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                  launchers = packageManager.queryIntentActivities(home, 0)
+                      .map { it.activityInfo.packageName }.toSet()
+                  ime = (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
+                      .enabledInputMethodList.map { it.packageName }.toSet()
+              }
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent) {
+                  if (e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+                  val pkg = e.packageName?.toString() ?: return
+                  if (pkg == "com.android.systemui" || pkg in ime) return
+                  if (pkg == lastPkg) return
+                  lastPkg = pkg
+
+                  val level = Prefs.level(this)
+                  if (level == Prefs.OFF) return
+                  if (pkg == packageName || pkg in launchers) return
+
+                  val now = System.currentTimeMillis()
+                  if (now - lastTime < 400) return
+                  lastTime = now
+
+                  main.post { play(pkg, level) }
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density)
+
+              private fun play(pkg: String, level: Int) {
+                  removeOverlay()
+                  val dur = when (level) { Prefs.LOW -> 220L; Prefs.MEDIUM -> 320L; else -> 460L }
+                  val startScale = when (level) { Prefs.LOW -> 0.90f; Prefs.MEDIUM -> 0.78f; else -> 0.60f }
+                  val startRadius = when (level) { Prefs.LOW -> 20f; Prefs.MEDIUM -> 32f; else -> 44f }
+
+                  val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                          Configuration.UI_MODE_NIGHT_YES
+                  val bg = GradientDrawable().apply {
+                      setColor(if (night) Color.parseColor("#101114") else Color.parseColor("#F4F5F7"))
+                      cornerRadius = dp(startRadius.toInt())
+                  }
+                  val card = FrameLayout(this).apply {
+                      background = bg
+                      scaleX = startScale; scaleY = startScale
+                      setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                  }
+                  val icon = ImageView(this).apply {
+                      try { setImageDrawable(packageManager.getApplicationIcon(pkg)) } catch (_: Exception) {}
+                  }
+                  val size = dp(72).toInt()
+                  card.addView(icon, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
+
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                              WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  try { wm.addView(card, lp) } catch (_: Exception) { return }
+                  overlay = card
+
+                  // Satu animator untuk semua properti -> sinkron & hemat CPU
+                  ValueAnimator.ofFloat(0f, 1f).apply {
+                      duration = dur
+                      interpolator = iosCurve
+                      addUpdateListener {
+                          val t = it.animatedValue as Float
+                          val s = startScale + (1f - startScale) * t
+                          card.scaleX = s; card.scaleY = s
+                          card.alpha = (1f - t * 1.15f).coerceIn(0f, 1f)
+                          bg.cornerRadius = dp(startRadius.toInt()) * (1f - t)
+                          val i = 1f + 0.7f * t
+                          icon.scaleX = i; icon.scaleY = i
+                      }
+                      addListener(object : AnimatorListenerAdapter() {
+                          override fun onAnimationEnd(a: Animator) { removeOverlay() }
+                          override fun onAnimationCancel(a: Animator) { removeOverlay() }
+                      })
+                      start()
+                  }
+              }
+
+              private fun removeOverlay() {
+                  overlay?.let {
+                      try { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) } catch (_: Exception) {}
+                  }
+                  overlay = null
+              }
+
+              override fun onInterrupt() { removeOverlay() }
+              override fun onDestroy() { removeOverlay(); super.onDestroy() }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/smoothopen/app/MainActivity.kt <<'EOF_FILE'
+          package com.smoothopen.app
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.*
+
+          class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(24), dp(48), dp(24), dp(24))
+                  }
+                  root.addView(TextView(this).apply { text = "Smooth Open"; textSize = 28f })
+                  root.addView(TextView(this).apply {
+                      text = "Animasi buka aplikasi halus ala iOS di semua launcher."
+                      setPadding(0, dp(8), 0, dp(24))
+                  })
+
+                  status = TextView(this).apply { textSize = 16f }
+                  root.addView(status)
+
+                  root.addView(Button(this).apply {
+                      text = "Aktifkan layanan (Aksesibilitas)"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  })
+
+                  root.addView(TextView(this).apply {
+                      text = "Level animasi"; textSize = 18f
+                      setPadding(0, dp(24), 0, dp(8))
+                  })
+
+                  val group = RadioGroup(this)
+                  val names = listOf("Mati", "Low (ringan)", "Medium", "High (paling halus)")
+                  names.forEachIndexed { i, n ->
+                      group.addView(RadioButton(this).apply { id = 100 + i; text = n })
+                  }
+                  group.check(100 + Prefs.level(this))
+                  group.setOnCheckedChangeListener { _, id ->
+                      Prefs.set(this, id - 100)
+                      Toast.makeText(this, "Tersimpan: ${names[id - 100]}", Toast.LENGTH_SHORT).show()
+                  }
+                  root.addView(group)
+
+                  root.addView(TextView(this).apply {
+                      text = "Setelah aktif, buka aplikasi apa pun dari launcher untuk melihat efeknya."
+                      gravity = Gravity.START
+                      setPadding(0, dp(24), 0, 0)
+                  })
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+                      ?.contains(packageName) == true
+                  status.text = if (enabled) "Status: AKTIF ✅" else "Status: belum aktif ❌"
+              }
+          }
+          EOF_FILE
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SmoothOpen-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
